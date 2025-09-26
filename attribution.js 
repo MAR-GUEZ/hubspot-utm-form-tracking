@@ -1,0 +1,181 @@
+
+(function () {
+  // --- CONFIG ---
+  const KEYS = ['utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content', 'gclid'];
+  const STORAGE_KEY = '_attribution';
+  const COOKIE_DAYS = 90; // how long to remember first touch
+  // If your HubSpot field internal names differ, map them here: left = form field, right = stored key
+  const FIELD_MAP = {
+    utm_source: 'utm_source',
+    utm_medium: 'utm_medium',
+    utm_campaign: 'utm_campaign',
+    utm_term: 'utm_term',
+    utm_content: 'utm_content',
+    gclid: 'gclid'
+  };
+  // Only append params to same-origin internal links. Add data-no-utm="true" to opt any link out.
+  const APPEND_TO_INTERNAL_LINKS = true;
+
+  // --- UTILITIES ---
+  const now = () => new Date().getTime();
+
+  function setCookie(name, value, days) {
+    const d = new Date();
+    d.setTime(d.getTime() + (days*24*60*60*1000));
+    document.cookie = `${encodeURIComponent(name)}=${encodeURIComponent(value)};expires=${d.toUTCString()};path=/;SameSite=Lax`;
+  }
+  function getCookie(name) {
+    const match = document.cookie.match(new RegExp('(?:^|; )' + encodeURIComponent(name) + '=([^;]*)'));
+    return match ? decodeURIComponent(match[1]) : null;
+  }
+  function parseSearchParams(search) {
+    const p = new URLSearchParams(search || window.location.search);
+    const out = {};
+    KEYS.forEach(k => {
+      const v = p.get(k);
+      if (v) out[k] = v;
+    });
+    return out;
+  }
+  function readStorage() {
+    try {
+      const fromLS = localStorage.getItem(STORAGE_KEY);
+      if (fromLS) return JSON.parse(fromLS);
+    } catch (e) {}
+    const fromCookie = getCookie(STORAGE_KEY);
+    if (fromCookie) {
+      try { return JSON.parse(fromCookie); } catch (e) {}
+    }
+    return null;
+  }
+  function writeStorage(obj, isFirstTouch) {
+    // Persist to both localStorage and cookie for resilience
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(obj)); } catch (e) {}
+    setCookie(STORAGE_KEY, JSON.stringify(obj), COOKIE_DAYS);
+    // Optionally expose on window for debugging
+    window._attribution = obj;
+  }
+  function buildQuery(obj) {
+    const params = new URLSearchParams();
+    Object.keys(obj).forEach(k => {
+      if (obj[k] != null && obj[k] !== '') params.set(k, obj[k]);
+    });
+    return params.toString();
+  }
+  function isSameOrigin(url) {
+    try {
+      const u = new URL(url, window.location.href);
+      return u.origin === window.location.origin;
+    } catch { return false; }
+  }
+
+  // --- CAPTURE (first touch wins; fills missing values on later touches) ---
+  const urlVals = parseSearchParams();
+  const existing = readStorage();
+  let merged = existing;
+
+  if (!existing) {
+    if (Object.keys(urlVals).length) {
+      merged = {
+        ...urlVals,
+        _createdAt: now(),
+        _lastSeenAt: now(),
+        _touches: 1
+      };
+      writeStorage(merged, true);
+    }
+  } else {
+    // Fill any missing fields with new values (but don't overwrite existing ones = first-touch)
+    let changed = false;
+    KEYS.forEach(k => {
+      if ((!existing[k] || existing[k] === '') && urlVals[k]) {
+        existing[k] = urlVals[k];
+        changed = true;
+      }
+    });
+    if (Object.keys(urlVals).length) { existing._touches = (existing._touches || 0) + 1; }
+    existing._lastSeenAt = now();
+    if (changed) writeStorage(existing, false);
+    merged = existing;
+  }
+
+  // --- CARRY FORWARD TO INTERNAL LINKS ---
+  function appendParamsToInternalLinks() {
+    if (!APPEND_TO_INTERNAL_LINKS) return;
+    const attrib = readStorage();
+    const toAppend = attrib ? buildQuery(attrib) : buildQuery(urlVals);
+    if (!toAppend) return;
+
+    document.querySelectorAll('a[href]').forEach(a => {
+      if (a.hasAttribute('data-no-utm')) return;
+      const href = a.getAttribute('href');
+      if (!href || href.startsWith('#') || href.startsWith('mailto:') || href.startsWith('tel:')) return;
+
+      if (!isSameOrigin(href)) return; // internal only
+      try {
+        const u = new URL(href, window.location.href);
+        // Don't duplicate keys already present
+        const cur = new URLSearchParams(u.search);
+        toAppend.split('&').forEach(pair => {
+          const [k,v] = pair.split('=');
+          if (!k) return;
+          if (!cur.has(k) && KEYS.includes(k)) cur.set(k, v);
+        });
+        u.search = cur.toString();
+        a.setAttribute('href', u.toString());
+      } catch {}
+    });
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', appendParamsToInternalLinks);
+  } else {
+    appendParamsToInternalLinks();
+  }
+
+  // --- HUBSPOT FORMS INTEGRATION ---
+  // Option A: If you control the embed, add onFormReady to hbspt.forms.create (see snippet below).
+  // Option B: If forms are embedded by HubSpot module and you can’t edit the embed, use HubSpot’s global postMessage listener to set values just before submit.
+
+  // Option B (works without changing embed code):
+  window.addEventListener('message', function (event) {
+    // HubSpot posts {type:"hsFormCallback", eventName: "...", id: <formGuid>}
+    if (!event || !event.data || event.data.type !== 'hsFormCallback') return;
+    const data = event.data;
+
+    // We only act on onFormReady to set default values and onFormSubmit to ensure values present.
+    if (data.eventName !== 'onFormReady' && data.eventName !== 'onFormSubmit') return;
+
+    // Cannot access iframe DOM due to cross-origin. Instead, use HubSpot-supported "set field value" via postMessage back to the form iframe.
+    // This uses the documented pattern: post a message to the form iframe with {type:'hsFormCallback', eventName:'onSetFieldValue', data:{name,value}}
+    try {
+      const formGuid = data.id;
+      // Find the target iframe for this form
+      const iframe = Array.from(document.querySelectorAll('iframe'))
+        .find(fr => fr.src && fr.src.includes('hsforms') && fr.src.includes(formGuid));
+      if (!iframe || !iframe.contentWindow) return;
+
+      const attrib = readStorage() || urlVals;
+      if (!attrib || Object.keys(attrib).length === 0) return;
+
+      Object.entries(FIELD_MAP).forEach(([fieldName, storedKey]) => {
+        const val = attrib[storedKey];
+        if (val) {
+          iframe.contentWindow.postMessage({
+            type: 'hsFormCallback',
+            eventName: 'onSetFieldValue',
+            data: { name: fieldName, value: val }
+          }, '*');
+        }
+      });
+    } catch (e) {
+      // swallow
+    }
+  }, false);
+
+  // Expose helpers (optional for debugging)
+  window.Attribution = {
+    get: readStorage,
+    set: (obj) => writeStorage(obj, false),
+    clear: () => { try { localStorage.removeItem(STORAGE_KEY); } catch (e) {} setCookie(STORAGE_KEY, '', -1); }
+  };
+})();

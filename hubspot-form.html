@@ -1,0 +1,137 @@
+<div id="hs-contact-form"></div>
+<!-- HubSpot Forms v2 -->
+<script src="https://js.hsforms.net/forms/v2.js" async defer></script>
+
+<script>
+(function () {
+  // --- CONFIG ---
+  const CONTACT_PAGE_PATH = '/contact'; // Change this to your contact page path
+  
+  // run only on the specified contact page
+  if (!new RegExp('^' + CONTACT_PAGE_PATH.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '/?$', 'i').test(location.pathname)) return;
+
+  var HS_PORTAL_ID = "REPLACE_WITH_PORTAL_ID";
+  var HS_FORM_ID   = "REPLACE_WITH_FORM_ID";
+  var TARGET_SEL   = "#hs-contact-form";
+  var MAX_WAIT_MS  = 25000;
+  var started      = Date.now();
+  var createdFlag  = "__hs_form_created_once";
+
+  // ---- utilities
+  function log(){ try{ console.log.apply(console, ["[HS]"].concat([].slice.call(arguments))); }catch(e){} }
+  function err(){ try{ console.error.apply(console, ["[HS]"].concat([].slice.call(arguments))); }catch(e){} }
+  function timeUp(){ return Date.now() - started > MAX_WAIT_MS; }
+
+  function allowlistedReady(cb){
+    // If you use a CMP (OneTrust/CookieYes/etc.), fire after it's ready;
+    // otherwise just proceed. Adjust if your CMP exposes a different hook.
+    if (window.Optanon && typeof window.Optanon.OnConsentChanged === "function") {
+      // proceed immediately as we aren't blocking strictly by consent here
+      cb();
+    } else if (typeof window.OptanonWrapper === "function") {
+      try { window.OptanonWrapper(); } catch(e){}
+      cb();
+    } else {
+      cb();
+    }
+  }
+
+  function ensureHsFormsLoaded(cb){
+    if (window.hbspt && window.hbspt.forms) return cb();
+    // hard-load again in case an optimizer delayed/blocked it
+    var s = document.createElement("script");
+    s.src = "https://js.hsforms.net/forms/v2.js";
+    s.async = true; s.defer = true;
+    s.onload = cb;
+    s.onerror = function(){ err("Failed to load forms/v2.js"); };
+    document.head.appendChild(s);
+  }
+
+  function waitFor(test, cb){
+    if (test()) return cb();
+    var t = setInterval(function(){
+      if (test()) { clearInterval(t); cb(); }
+      else if (timeUp()) { clearInterval(t); err("Timed out waiting:", test.toString()); }
+    }, 120);
+  }
+
+  function removeStragglerIframes(){
+    // remove any hsforms iframes that are NOT in our target
+    var frames = Array.from(document.querySelectorAll('iframe[src*="hsforms"]'));
+    frames.forEach(function(fr){
+      if (!fr.closest(TARGET_SEL)) {
+        log("Removing stray hsforms iframe not in target:", fr);
+        fr.remove();
+      }
+    });
+  }
+
+  function createOnce(){
+    if (window[createdFlag]) { log("Form already created; skipping."); return; }
+    window[createdFlag] = true;
+
+    var target = document.querySelector(TARGET_SEL);
+    if (!target) { err("Target not found:", TARGET_SEL); return; }
+
+    // clean up any earlier injected frames
+    removeStragglerIframes();
+
+    window.hbspt.forms.create({
+      region: "na1",
+      portalId: HS_PORTAL_ID,
+      formId: HS_FORM_ID,
+      target: TARGET_SEL,
+      onFormReady: function($form){
+        log("Form ready in target:", TARGET_SEL);
+        // Optional: fill hidden fields from your attribution script
+        try {
+          var attrib = (window.Attribution && window.Attribution.get && window.Attribution.get()) || {};
+          var p = new URLSearchParams(location.search), urlVals = {};
+          ['utm_source','utm_medium','utm_campaign','utm_term','utm_content','gclid'].forEach(function(k){
+            var v=p.get(k); if(v) urlVals[k]=v;
+          });
+          var vals = Object.assign({}, urlVals, attrib);
+          ['utm_source','utm_medium','utm_campaign','utm_term','utm_content','gclid'].forEach(function(name){
+            var value = vals[name]; if (!value) return;
+            var $input = $form.find('[name="'+name+'"]');
+            if ($input && $input.length) $input.val(value).trigger('change');
+          });
+        } catch(e) { log("Attribution fill warning:", e); }
+      }
+    });
+
+    // sanity check after create()
+    setTimeout(function(){
+      var frames = Array.from(document.querySelectorAll('iframe[src*="hsforms"]'));
+      if (!frames.length) err("No hsforms iframe present after create().");
+      else {
+        frames.forEach(function(fr, i){
+          log("iframe["+i+"] parent:", fr.closest(TARGET_SEL) ? TARGET_SEL : (fr.parentElement && fr.parentElement.tagName));
+        });
+      }
+    }, 1500);
+  }
+
+  function init(){
+    allowlistedReady(function(){
+      ensureHsFormsLoaded(function(){
+        waitFor(function(){ return window.hbspt && window.hbspt.forms && typeof window.hbspt.forms.create === "function"; }, function(){
+          // If your page builder injects content late (AJAX/SPA), wait for the container via MutationObserver.
+          if (document.querySelector(TARGET_SEL)) { createOnce(); }
+          else {
+            var mo = new MutationObserver(function(){
+              if (document.querySelector(TARGET_SEL)) { mo.disconnect(); createOnce(); }
+            });
+            mo.observe(document.documentElement, { childList:true, subtree:true });
+            // fallback timeout
+            setTimeout(function(){ mo.disconnect(); if (document.querySelector(TARGET_SEL)) createOnce(); else err("Target never appeared."); }, MAX_WAIT_MS);
+          }
+        });
+      });
+    });
+  }
+
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
+  else init();
+})();
+</script>
